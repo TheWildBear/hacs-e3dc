@@ -35,12 +35,17 @@ from custom_components.e3dc_rscp.utils import (
 )
 
 from .const import (
-    CONF_RSCPKEY,
     CONF_CREATE_BATTERY_DEVICES,
+    CONF_EMOBILITY_CLOUD,
+    CONF_PORTAL_PASSWORD,
+    CONF_PORTAL_USERNAME,
+    CONF_RSCPKEY,
     CONF_SCAN_INTERVAL,
     DEFAULT_CREATE_BATTERY_DEVICES,
+    DEFAULT_EMOBILITY_CLOUD,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
+    EMOBILITY_REFRESH_INTERVAL,
     MAX_SCAN_INTERVAL,
     MAX_WALLBOXES_POSSIBLE,
     MIN_SCAN_INTERVAL,
@@ -58,6 +63,15 @@ from .e3dc_proxy import (
     E3DCAlreadyInUseError,
     E3DCFeatureUnsupportedError,
     E3DCProxy,
+)
+from .emobility import (
+    CARD_STATUS_ACTIVE,
+    CARD_STATUS_BLOCKED,
+    EmobilityClient,
+    aggregate_card_sessions,
+    card_data_key,
+    card_device_identifier,
+    is_card_active,
 )
 from .battery_manager import E3DCBatteryManager, E3DCBattery, E3DCBatteryPack
 
@@ -309,6 +323,20 @@ class E3DCCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._pvi_indices: list[int] = []
         self._wallbox_capabilities: dict[int, dict[str, bool | None]] = {}
         self._pending_wallbox_probes: dict[tuple[int, str], tuple[Any, Any]] = {}
+        self._emobility_enabled_option: bool = bool(
+            config_entry.options.get(CONF_EMOBILITY_CLOUD, DEFAULT_EMOBILITY_CLOUD)
+        )
+        self._emobility_username: str = str(
+            config_entry.options.get(CONF_PORTAL_USERNAME) or ""
+        ).strip()
+        self._emobility_password: str = str(
+            config_entry.options.get(CONF_PORTAL_PASSWORD) or ""
+        )
+        self._emobility_client: EmobilityClient | None = None
+        self._emobility_storage_id: str | None = None
+        self._emobility_cards: list[dict[str, Any]] = []
+        self._emobility_cards_by_rfid: dict[str, dict[str, Any]] = {}
+        self._next_emobility_update: float = 0
 
         # Initialize battery manager
         self.battery_manager = E3DCBatteryManager(
@@ -392,6 +420,67 @@ class E3DCCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self._load_timezone_settings()
         await self._async_detect_capabilities()
         await self._load_static_system_info()
+        self._setup_emobility_client()
+
+    def _setup_emobility_client(self) -> None:
+        """Create the optional eMobility cloud client if enabled."""
+        if not self._emobility_enabled_option:
+            return
+        storage_id = str(getattr(self.proxy.e3dc, "serialNumber", "") or "").strip()
+        if not storage_id:
+            _LOGGER.warning(
+                "E3DC eMobility cloud is enabled but the storage serial number is "
+                "unavailable"
+            )
+            return
+        if not self._emobility_username or not self._emobility_password:
+            _LOGGER.warning(
+                "E3DC eMobility cloud is enabled but portal credentials are missing"
+            )
+            return
+        self._emobility_storage_id = storage_id
+        self._emobility_client = EmobilityClient(
+            self.hass,
+            self._emobility_username,
+            self._emobility_password,
+            storage_id,
+        )
+
+    @property
+    def emobility_enabled(self) -> bool:
+        """Return whether the optional eMobility cloud client is active."""
+        return self._emobility_client is not None
+
+    @property
+    def emobility_storage_id(self) -> str | None:
+        """Return the storage serial number used for the eMobility API."""
+        return self._emobility_storage_id
+
+    @property
+    def emobility_cards(self) -> list[dict[str, Any]]:
+        """Return the known eMobility charging cards."""
+        return list(self._emobility_cards)
+
+    def emobility_device_info(self, card: dict[str, Any]) -> DeviceInfo:
+        """Return the device registry info for an eMobility card."""
+        assert self._emobility_storage_id is not None
+        rfid = str(card.get("rfid") or "")
+        raw_device_info: dict[str, Any] = {
+            "identifiers": {
+                (
+                    DOMAIN,
+                    card_device_identifier(self._emobility_storage_id, rfid),
+                )
+            },
+            "manufacturer": "E3DC",
+            "model": "eMobility charging card",
+            "name": str(card.get("name") or f"RFID {rfid}"),
+            "serial_number": rfid,
+            "configuration_url": "https://my.e3dc.com/",
+        }
+        if self.hub_device_id is not None:
+            raw_device_info["via_device_id"] = self.hub_device_id
+        return cast(DeviceInfo, raw_device_info)
 
     def _log_loader_error(self, key: str, message: str, ex: Exception) -> None:
         """Log a polling failure once as warning, afterwards as debug."""
@@ -1260,6 +1349,10 @@ class E3DCCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         else:
             _LOGGER.debug("Not polling wallbox, they are updating right now")
 
+        if self.emobility_enabled and time() >= self._next_emobility_update:
+            _LOGGER.debug("Polling E3DC eMobility cloud")
+            await self._load_and_process_emobility()
+
         if self.create_battery_devices:
             _LOGGER.debug("Polling battery data")
             await self.battery_manager.async_load_and_process_battery_data()
@@ -1664,6 +1757,94 @@ class E3DCCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         reader_enabled = settings.get("rfid_reader_enabled")
                         if isinstance(reader_enabled, bool):
                             self._mydata[f"{wallbox_key}-rfid-reader"] = reader_enabled
+
+    def _store_emobility_cards(self) -> None:
+        """Store card switch states and initial energy sensor entries."""
+        if self._emobility_storage_id is None:
+            return
+        for card in self._emobility_cards:
+            rfid = str(card["rfid"])
+            active_key = card_data_key(self._emobility_storage_id, rfid, "active")
+            energy_key = card_data_key(self._emobility_storage_id, rfid, "energy")
+            self._mydata[active_key] = is_card_active(card.get("status"))
+            if energy_key not in self._mydata:
+                self._mydata[energy_key] = None
+                self._mydata[f"{energy_key}-attributes"] = None
+
+    def _store_emobility_energy(self, aggregate: dict[str, dict[str, Any]]) -> None:
+        """Store aggregated per-card charging energy and attributes."""
+        if self._emobility_storage_id is None:
+            return
+        for card in self._emobility_cards:
+            rfid = str(card["rfid"])
+            entry = aggregate.get(rfid.upper(), {})
+            energy_key = card_data_key(self._emobility_storage_id, rfid, "energy")
+            self._mydata[energy_key] = round(float(entry.get("energy_all", 0.0)), 3)
+            attributes: dict[str, Any] = {
+                "sessions": int(entry.get("sessions", 0)),
+                "solar_energy_wh": round(float(entry.get("energy_solar", 0.0)), 3),
+                "status": card.get("status"),
+            }
+            last_session = entry.get("last_session")
+            if isinstance(last_session, datetime):
+                attributes["last_session"] = last_session.isoformat()
+                attributes["last_session_energy_wh"] = round(
+                    float(entry.get("last_session_energy", 0.0)), 3
+                )
+            self._mydata[f"{energy_key}-attributes"] = attributes
+
+    async def _load_and_process_emobility(self) -> None:
+        """Load cards and charging sessions from the E3DC eMobility cloud."""
+        if self._emobility_client is None or self._emobility_storage_id is None:
+            return
+        self._next_emobility_update = time() + EMOBILITY_REFRESH_INTERVAL
+
+        try:
+            cards = await self._emobility_client.async_get_cards()
+        except HomeAssistantError as ex:
+            self._log_loader_error(
+                "emobility_cards", "Failed to load eMobility cards", ex
+            )
+            self._next_emobility_update = time() + 60
+        else:
+            self._emobility_cards = cards
+            self._emobility_cards_by_rfid = {
+                str(card["rfid"]).upper(): card for card in cards
+            }
+            self._store_emobility_cards()
+
+        try:
+            sessions = await self._emobility_client.async_get_sessions()
+        except HomeAssistantError as ex:
+            self._log_loader_error(
+                "emobility_sessions",
+                "Failed to load eMobility charging sessions",
+                ex,
+            )
+            self._next_emobility_update = time() + 60
+            return
+
+        if not self._emobility_cards:
+            return
+        self._store_emobility_energy(aggregate_card_sessions(sessions))
+
+    async def async_set_emobility_card_active(self, rfid: str, active: bool) -> None:
+        """Activate or block an eMobility charging card."""
+        if self._emobility_client is None or self._emobility_storage_id is None:
+            raise HomeAssistantError("E3DC eMobility cloud is not enabled")
+        card = self._emobility_cards_by_rfid.get(str(rfid).upper())
+        if card is None:
+            raise HomeAssistantError(f"Unknown eMobility card {rfid}")
+        status = CARD_STATUS_ACTIVE if active else CARD_STATUS_BLOCKED
+        try:
+            await self._emobility_client.async_set_card_status(card, status)
+        except HomeAssistantError as ex:
+            raise HomeAssistantError(
+                f"Failed to update eMobility card {rfid}: {ex}"
+            ) from ex
+        card["status"] = status
+        key = card_data_key(self._emobility_storage_id, rfid, "active")
+        self._mydata[key] = active
 
     async def _load_and_process_pvi_extended(
         self, include_power: bool = True, include_energy: bool = False

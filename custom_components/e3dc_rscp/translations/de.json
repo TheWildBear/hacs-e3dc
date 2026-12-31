@@ -128,13 +128,23 @@
             "init": {
                 "data": {
                     "create_battery_devices": "Batteriegeräte anlegen",
-                    "scan_interval": "Abfrageintervall"
+                    "scan_interval": "Abfrageintervall",
+                    "emobility_cloud": "eMobility-Daten aus der Cloud abrufen",
+                    "portal_username": "E3DC-Portal-Benutzername",
+                    "portal_password": "E3DC-Portal-Passwort"
                 },
                 "data_description": {
-                    "scan_interval": "Wie oft Leistungs- und Statuswerte vom E3DC abgefragt werden (5–60 Sekunden). Die Tagesstatistiken haben ihren eigenen Rhythmus."
+                    "scan_interval": "Wie oft Leistungs- und Statuswerte vom E3DC abgefragt werden (5–60 Sekunden). Die Tagesstatistiken haben ihren eigenen Rhythmus.",
+                    "emobility_cloud": "Ladekarten, Kartenfreigaben und Ladehistorie aus der E3DC-eMobility-Cloud abrufen. Benötigt den E3DC-Portal-Login; die lokalen RSCP-Zugangsdaten werden nicht verwendet.",
+                    "portal_username": "Dein Benutzername (E-Mail) für my.e3dc.com. Wird nur bei aktiviertem Cloud-eMobility verwendet.",
+                    "portal_password": "Dein Passwort für my.e3dc.com. Wird nur bei aktiviertem Cloud-eMobility verwendet."
                 },
                 "title": "E3DC-RSCP-Optionen"
             }
+        },
+        "error": {
+            "invalid_auth": "Anmeldung am E3DC-Portal fehlgeschlagen",
+            "cannot_connect": "E3DC-Portal ist nicht erreichbar"
         }
     },
     "selector": {
@@ -946,6 +956,9 @@
             "wallbox-session-duration": {
                 "name": "Dauer der Session"
             },
+            "emobility-card-energy": {
+                "name": "Geladene Energie"
+            },
             "power-mode": {
                 "name": "Modus",
                 "state": {
@@ -1034,6 +1047,9 @@
             },
             "wallbox-rfid-reader": {
                 "name": "RFID-Leser"
+            },
+            "emobility-card-active": {
+                "name": "Karte aktiv"
             }
         },
         "button": {

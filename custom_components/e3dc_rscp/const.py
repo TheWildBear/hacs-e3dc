@@ -21,6 +21,11 @@ CONF_SCAN_INTERVAL = "scan_interval"
 DEFAULT_SCAN_INTERVAL = 10
 MIN_SCAN_INTERVAL = 5
 MAX_SCAN_INTERVAL = 60
+CONF_EMOBILITY_CLOUD = "emobility_cloud"
+DEFAULT_EMOBILITY_CLOUD = False
+CONF_PORTAL_USERNAME = "portal_username"
+CONF_PORTAL_PASSWORD = "portal_password"
+EMOBILITY_REFRESH_INTERVAL = 300
 
 # Battery module sensors (all are raw sensors with data_key)
 BATTERY_MODULE_RAW_SENSORS: tuple[tuple[str, str], ...] = (

@@ -45,6 +45,7 @@ code.
   - [EMS Extended](#ems-extended)
   - [Wallbox Diagnostics and Per-Phase Metering](#wallbox-diagnostics-and-per-phase-metering)
   - [Wallbox RFID and Charging Sessions](#wallbox-rfid-and-charging-sessions)
+  - [eMobility Cloud](#emobility-cloud)
 - [Configuration Controls](#configuration-controls)
   - [Numbers](#numbers)
   - [Switches](#switches)
@@ -322,8 +323,31 @@ default.
 
 Session sensors show the live session reported by the wallbox and can be empty
 when no vehicle is connected. Card management and aggregated per-card charging
-history remain in the E3DC portal's eMobility module and are not available over
-the local RSCP interface.
+history are not available over the local RSCP interface; enable the optional
+[eMobility Cloud](#emobility-cloud) integration for those.
+
+### eMobility Cloud
+
+Optional, opt-in access to the E3DC eMobility cloud (`my.e3dc.com`). Enable
+**Fetch eMobility data from the cloud** in the integration options and enter
+the E3DC portal username/password there. The stored local RSCP credentials are
+not used for the cloud login, so a separate portal login is required when the
+integration is configured with local authentication.
+
+While the option is disabled, no requests are sent to the portal or eMobility
+services and no eMobility entities are created. When enabled, the integration
+logs in to the portal, refreshes its token automatically and polls cards and
+charging sessions every 5 minutes. Login failures do not affect the local RSCP
+connection.
+
+For each charging card a device is created with:
+
+| Entity | Description |
+|--------|-------------|
+| Card active (switch) | Reads the card status from the portal. Turning it off blocks the card (`DENIED`); turning it on activates it (`OK`). Writes wait for the API response before the state changes. |
+| Charged energy (sensor) | Sum of `energyAll` over all charging sessions assigned to this card (attributes: session count, solar energy, last session time and energy) |
+
+The eMobility cloud API is unofficial and can change without notice.
 
 ## Configuration Controls
 

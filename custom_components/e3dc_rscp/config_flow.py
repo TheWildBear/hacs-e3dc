@@ -42,9 +42,13 @@ from homeassistant.helpers.service_info import ssdp as SSDP
 
 from .const import (
     CONF_CREATE_BATTERY_DEVICES,
+    CONF_EMOBILITY_CLOUD,
     CONF_FARMCONTROLLER,
+    CONF_PORTAL_PASSWORD,
+    CONF_PORTAL_USERNAME,
     CONF_SCAN_INTERVAL,
     DEFAULT_CREATE_BATTERY_DEVICES,
+    DEFAULT_EMOBILITY_CLOUD,
     DEFAULT_SCAN_INTERVAL,
     MAX_SCAN_INTERVAL,
     MIN_SCAN_INTERVAL,
@@ -59,6 +63,7 @@ from .const import (
     LOCAL_USERNAME,
 )
 from .e3dc_proxy import E3DCProxy
+from .emobility import EmobilityAuthError, async_validate_portal_login
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -576,23 +581,46 @@ class E3DCOptionsFlowHandler(config_entries.OptionsFlowWithReload):
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         """Manage the options."""
+        errors: dict[str, str] = {}
         if user_input is not None:
-            return self.async_create_entry(title="", data=user_input)
+            emobility_enabled = bool(user_input.get(CONF_EMOBILITY_CLOUD, False))
+            portal_username = str(user_input.get(CONF_PORTAL_USERNAME) or "").strip()
+            portal_password = str(user_input.get(CONF_PORTAL_PASSWORD) or "")
+            if emobility_enabled:
+                if not portal_username or not portal_password:
+                    errors["base"] = ERROR_AUTH_INVALID
+                else:
+                    try:
+                        await async_validate_portal_login(
+                            self.hass, portal_username, portal_password
+                        )
+                    except EmobilityAuthError:
+                        errors["base"] = ERROR_AUTH_INVALID
+                    except HomeAssistantError:
+                        errors["base"] = ERROR_CANNOT_CONNECT
+            if not errors:
+                data = dict(user_input)
+                data[CONF_EMOBILITY_CLOUD] = emobility_enabled
+                data[CONF_PORTAL_USERNAME] = portal_username
+                data[CONF_PORTAL_PASSWORD] = portal_password
+                return self.async_create_entry(title="", data=data)
 
+        options = self.config_entry.options
+        values = user_input if user_input is not None else options
         return self.async_show_form(
             step_id="init",
             data_schema=vol.Schema(
                 {
                     vol.Required(
                         CONF_CREATE_BATTERY_DEVICES,
-                        default=self.config_entry.options.get(
+                        default=values.get(
                             CONF_CREATE_BATTERY_DEVICES,
                             DEFAULT_CREATE_BATTERY_DEVICES,
                         ),
                     ): cv.boolean,
                     vol.Required(
                         CONF_SCAN_INTERVAL,
-                        default=self.config_entry.options.get(
+                        default=values.get(
                             CONF_SCAN_INTERVAL,
                             DEFAULT_SCAN_INTERVAL,
                         ),
@@ -605,6 +633,22 @@ class E3DCOptionsFlowHandler(config_entries.OptionsFlowWithReload):
                             mode=NumberSelectorMode.BOX,
                         )
                     ),
+                    vol.Required(
+                        CONF_EMOBILITY_CLOUD,
+                        default=values.get(
+                            CONF_EMOBILITY_CLOUD,
+                            DEFAULT_EMOBILITY_CLOUD,
+                        ),
+                    ): cv.boolean,
+                    vol.Optional(
+                        CONF_PORTAL_USERNAME,
+                        default=str(values.get(CONF_PORTAL_USERNAME) or ""),
+                    ): str,
+                    vol.Optional(
+                        CONF_PORTAL_PASSWORD,
+                        default=str(values.get(CONF_PORTAL_PASSWORD) or ""),
+                    ): TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD)),
                 }
             ),
+            errors=errors,
         )

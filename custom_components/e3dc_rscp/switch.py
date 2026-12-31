@@ -20,6 +20,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
 from .coordinator import E3DCCoordinator
+from .emobility import card_data_key
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -339,7 +340,57 @@ async def async_setup_entry(
                 )
             )
 
+    emobility_keys: set[str] = set()
+
+    def _collect_emobility_switches() -> list[E3DCSwitch]:
+        storage_id = coordinator.emobility_storage_id
+        if not coordinator.emobility_enabled or storage_id is None:
+            return []
+        new_entities: list[E3DCSwitch] = []
+        for card in coordinator.emobility_cards:
+            rfid = str(card["rfid"])
+            key = card_data_key(storage_id, rfid, "active")
+            if key in emobility_keys:
+                continue
+            emobility_keys.add(key)
+            description = E3DCSwitchEntityDescription(
+                key=key,
+                translation_key="emobility-card-active",
+                on_icon="mdi:card-account-details",
+                off_icon="mdi:card-account-details-outline",
+                device_class=SwitchDeviceClass.SWITCH,
+                entity_category=EntityCategory.CONFIG,
+                async_turn_on_action=lambda coordinator, rfid=rfid: (
+                    coordinator.async_set_emobility_card_active(rfid, True)
+                ),
+                async_turn_off_action=lambda coordinator, rfid=rfid: (
+                    coordinator.async_set_emobility_card_active(rfid, False)
+                ),
+            )
+            new_entities.append(
+                E3DCSwitch(
+                    coordinator,
+                    description,
+                    entry.unique_id,
+                    coordinator.emobility_device_info(card),
+                )
+            )
+        return new_entities
+
+    entities.extend(_collect_emobility_switches())
     async_add_entities(entities)
+
+    if coordinator.emobility_enabled:
+
+        @callback
+        def _async_add_new_emobility_switches() -> None:
+            new_entities = _collect_emobility_switches()
+            if new_entities:
+                async_add_entities(new_entities)
+
+        entry.async_on_unload(
+            coordinator.async_add_listener(_async_add_new_emobility_switches)
+        )
 
 
 class E3DCSwitch(CoordinatorEntity, SwitchEntity):

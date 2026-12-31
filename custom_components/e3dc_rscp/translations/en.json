@@ -128,13 +128,23 @@
             "init": {
                 "data": {
                     "create_battery_devices": "Create battery devices",
-                    "scan_interval": "Update interval"
+                    "scan_interval": "Update interval",
+                    "emobility_cloud": "Fetch eMobility data from the cloud",
+                    "portal_username": "E3DC portal username",
+                    "portal_password": "E3DC portal password"
                 },
                 "data_description": {
-                    "scan_interval": "How often power and status values are polled from the E3DC (5–60 seconds). Daily statistics stay on their own schedule."
+                    "scan_interval": "How often power and status values are polled from the E3DC (5–60 seconds). Daily statistics stay on their own schedule.",
+                    "emobility_cloud": "Fetch charging cards, card authorization and charging history from the E3DC eMobility cloud. Requires your E3DC portal login; local RSCP credentials are not used.",
+                    "portal_username": "Your my.e3dc.com account username (email). Only used when cloud eMobility is enabled.",
+                    "portal_password": "Your my.e3dc.com account password. Only used when cloud eMobility is enabled."
                 },
                 "title": "E3DC RSCP options"
             }
+        },
+        "error": {
+            "invalid_auth": "E3DC portal login failed",
+            "cannot_connect": "Could not reach the E3DC portal"
         }
     },
     "selector": {
@@ -940,6 +950,9 @@
             "wallbox-session-duration": {
                 "name": "Session duration"
             },
+            "emobility-card-energy": {
+                "name": "Charged energy"
+            },
             "power-mode": {
                 "name": "Mode",
                 "state": {
@@ -1028,6 +1041,9 @@
             },
             "wallbox-rfid-reader": {
                 "name": "RFID reader"
+            },
+            "emobility-card-active": {
+                "name": "Card active"
             }
         },
         "button": {

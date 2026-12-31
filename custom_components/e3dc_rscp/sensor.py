@@ -27,7 +27,7 @@ from homeassistant.const import (
     UnitOfTemperature,
     UnitOfTime,
 )
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.typing import StateType
@@ -47,6 +47,7 @@ from .coordinator import (
     SESSION_STATUS_OPTIONS,
     UPDATE_STATUS_OPTIONS,
 )
+from .emobility import card_data_key
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1506,6 +1507,65 @@ def _build_wallbox_optional_sensors(
     return entities
 
 
+def _build_new_emobility_sensors(
+    coordinator: E3DCCoordinator, known_keys: set[str], uid: str
+) -> list[E3DCSensor]:
+    """Build sensors for eMobility cards that do not have an entity yet."""
+    storage_id = coordinator.emobility_storage_id
+    if not coordinator.emobility_enabled or storage_id is None:
+        return []
+    new_entities: list[E3DCSensor] = []
+    for card in coordinator.emobility_cards:
+        rfid = str(card["rfid"])
+        key = card_data_key(storage_id, rfid, "energy")
+        if key in known_keys:
+            continue
+        known_keys.add(key)
+        description = E3DCSensorEntityDescription(
+            key=key,
+            translation_key="emobility-card-energy",
+            icon="mdi:card-account-details",
+            native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
+            suggested_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+            suggested_display_precision=2,
+            device_class=SensorDeviceClass.ENERGY,
+            state_class=SensorStateClass.TOTAL_INCREASING,
+        )
+        new_entities.append(
+            E3DCSensor(
+                coordinator,
+                description,
+                uid,
+                coordinator.emobility_device_info(card),
+            )
+        )
+    return new_entities
+
+
+def _register_emobility_sensor_listener(
+    entry: ConfigEntry,
+    coordinator: E3DCCoordinator,
+    known_keys: set[str],
+    async_add_entities: AddEntitiesCallback,
+) -> None:
+    """Add eMobility card sensors that appear after setup on coordinator updates."""
+    if not coordinator.emobility_enabled:
+        return
+    assert isinstance(entry.unique_id, str)
+
+    @callback
+    def _async_add_new_emobility_sensors() -> None:
+        new_entities = _build_new_emobility_sensors(
+            coordinator, known_keys, entry.unique_id
+        )
+        if new_entities:
+            async_add_entities(new_entities)
+
+    entry.async_on_unload(
+        coordinator.async_add_listener(_async_add_new_emobility_sensors)
+    )
+
+
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
@@ -2016,6 +2076,11 @@ async def async_setup_entry(
             )
         )
 
+    emobility_keys: set[str] = set()
+    entities.extend(
+        _build_new_emobility_sensors(coordinator, emobility_keys, entry.unique_id)
+    )
+
     if len(coordinator.wallboxes) > 0:
         wallbox_consumption_description = E3DCSensorEntityDescription(
             key="wallbox-consumption",
@@ -2032,6 +2097,9 @@ async def async_setup_entry(
         )
 
     async_add_entities(entities)
+    _register_emobility_sensor_listener(
+        entry, coordinator, emobility_keys, async_add_entities
+    )
 
 
 def _format_error_time(raw: Any) -> str:
