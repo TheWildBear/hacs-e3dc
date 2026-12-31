@@ -1,10 +1,16 @@
 """Coordinator for E3DC integration."""
 
+<<<<<<< HEAD
 import asyncio
+=======
+import csv
+>>>>>>> b8317f1 (feat: extend eMobility costs, sessions, cards and services)
 from datetime import UTC, datetime, timedelta
 from functools import partial
+import io
 import logging
 import math
+from pathlib import Path
 from time import time
 from typing import Any, Final, TypedDict, cast
 import pytz
@@ -12,6 +18,9 @@ import re
 
 from e3dc._rscpTags import PowermeterType
 
+from homeassistant.components.energy import (
+    async_get_manager as async_get_energy_manager,
+)
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback, Event
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
@@ -71,7 +80,10 @@ from .emobility import (
     aggregate_card_sessions,
     card_data_key,
     card_device_identifier,
+    card_slug,
+    find_active_sessions,
     is_card_active,
+    normalize_session,
 )
 from .battery_manager import E3DCBatteryManager, E3DCBattery, E3DCBatteryPack
 
@@ -336,6 +348,12 @@ class E3DCCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._emobility_storage_id: str | None = None
         self._emobility_cards: list[dict[str, Any]] = []
         self._emobility_cards_by_rfid: dict[str, dict[str, Any]] = {}
+        self._emobility_vehicles_by_rfid: dict[str, dict[str, Any]] = {}
+        self._emobility_sessions: list[dict[str, Any]] = []
+        self._emobility_completed_session_ids: set[str] | None = None
+        self._emobility_pending_events: list[dict[str, Any]] = []
+        self._emobility_fallback_price: float | None = None
+        self._emobility_fallback_price_source: str | None = None
         self._next_emobility_update: float = 0
 
         # Initialize battery manager
@@ -460,6 +478,34 @@ class E3DCCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def emobility_cards(self) -> list[dict[str, Any]]:
         """Return the known eMobility charging cards."""
         return list(self._emobility_cards)
+
+    @property
+    def emobility_vehicles(self) -> list[dict[str, Any]]:
+        """Return the known eMobility vehicles."""
+        return list(self._emobility_vehicles_by_rfid.values())
+
+    @property
+    def emobility_currency(self) -> str:
+        """Return the configured Home Assistant currency."""
+        return str(getattr(self.hass.config, "currency", "") or "EUR")
+
+    def pop_emobility_events(self) -> list[dict[str, Any]]:
+        """Return and clear pending eMobility session events."""
+        events = list(self._emobility_pending_events)
+        self._emobility_pending_events.clear()
+        return events
+
+    def _emobility_wallbox_names(self) -> dict[str, str]:
+        """Map cloud wallbox IDs (local wallbox serial numbers) to names."""
+        names: dict[str, str] = {}
+        for wallbox in self._wallboxes:
+            info = wallbox.get("deviceInfo") or {}
+            serial = info.get("serial_number")
+            if serial:
+                names[str(serial)] = str(
+                    info.get("name") or f"Wallbox {wallbox['index']}"
+                )
+        return names
 
     def emobility_device_info(self, card: dict[str, Any]) -> DeviceInfo:
         """Return the device registry info for an eMobility card."""
@@ -1100,6 +1146,11 @@ class E3DCCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.wallboxes.append(wallbox)
             else:
                 _LOGGER.debug("No Wallbox with index %s has been found", wallbox_index)
+
+        if self.emobility_enabled:
+            # The first emobility poll runs before wallboxes are identified;
+            # refresh once so session wallbox IDs can be mapped to names.
+            self._next_emobility_update = 0
 
     async def async_identify_sgready(self) -> None:
         """Identify availability of SG Ready support."""
@@ -1759,49 +1810,251 @@ class E3DCCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             self._mydata[f"{wallbox_key}-rfid-reader"] = reader_enabled
 
     def _store_emobility_cards(self) -> None:
-        """Store card switch states and initial energy sensor entries."""
+        """Store card states, editable fields and initial per-card entries."""
         if self._emobility_storage_id is None:
             return
+        storage_id = self._emobility_storage_id
         for card in self._emobility_cards:
             rfid = str(card["rfid"])
-            active_key = card_data_key(self._emobility_storage_id, rfid, "active")
-            energy_key = card_data_key(self._emobility_storage_id, rfid, "energy")
+            active_key = card_data_key(storage_id, rfid, "active")
+            name_key = card_data_key(storage_id, rfid, "name")
+            description_key = card_data_key(storage_id, rfid, "description")
             self._mydata[active_key] = is_card_active(card.get("status"))
-            if energy_key not in self._mydata:
-                self._mydata[energy_key] = None
-                self._mydata[f"{energy_key}-attributes"] = None
+            self._mydata[name_key] = str(card.get("name") or "")
+            self._mydata[description_key] = str(card.get("description") or "")
+            for suffix in (
+                "energy",
+                "cost",
+                "last-session",
+                "vehicle",
+            ):
+                key = card_data_key(storage_id, rfid, suffix)
+                self._mydata.setdefault(key, None)
+                self._mydata.setdefault(f"{key}-attributes", None)
+        self._mydata["emobility-card-count"] = len(self._emobility_cards)
 
-    def _store_emobility_energy(self, aggregate: dict[str, dict[str, Any]]) -> None:
-        """Store aggregated per-card charging energy and attributes."""
+    def _store_emobility_vehicle(self, card: dict[str, Any]) -> None:
+        """Store vehicle metadata for a charging card."""
         if self._emobility_storage_id is None:
             return
+        rfid = str(card["rfid"])
+        vehicle = self._emobility_vehicles_by_rfid.get(rfid.upper())
+        key = card_data_key(self._emobility_storage_id, rfid, "vehicle")
+        if not vehicle:
+            self._mydata[key] = None
+            self._mydata[f"{key}-attributes"] = None
+            return
+        display = (
+            vehicle.get("name")
+            or vehicle.get("description")
+            or vehicle.get("license_plate")
+            or None
+        )
+        self._mydata[key] = display
+        self._mydata[f"{key}-attributes"] = {
+            "vehicle_id": vehicle.get("id"),
+            "name": vehicle.get("name") or None,
+            "description": vehicle.get("description") or None,
+            "license_plate": vehicle.get("license_plate") or None,
+            "color": vehicle.get("color") or None,
+            "horsepower": vehicle.get("horsepower") or None,
+            "avg_consumption": vehicle.get("avg_consumption"),
+            "battery_capacity": vehicle.get("battery_capacity"),
+        }
+
+    def _store_all_emobility_vehicles(self) -> None:
+        for card in self._emobility_cards:
+            self._store_emobility_vehicle(card)
+        self._mydata["emobility-vehicle-count"] = len(self._emobility_vehicles_by_rfid)
+
+    def _emobility_session_attributes(self, session: dict[str, Any]) -> dict[str, Any]:
+        """Build HA attributes for a normalized charging session."""
+        rfid = str(session.get("rfid") or "").strip()
+        card = self._emobility_cards_by_rfid.get(rfid.upper()) if rfid else None
+        vehicle = self._emobility_vehicles_by_rfid.get(rfid.upper()) if rfid else None
+        start_at = session.get("start_at")
+        stop_at = session.get("stop_at")
+        return {
+            "session_id": session.get("session_id") or None,
+            "card": (card or {}).get("name") or rfid or None,
+            "rfid": rfid or None,
+            "vehicle": (vehicle or {}).get("name") or None,
+            "wallbox": session.get("wallbox"),
+            "wallbox_id": session.get("wallbox_id") or None,
+            "auth_type": session.get("auth_type") or None,
+            "status": session.get("status") or None,
+            "start_at": start_at.isoformat()
+            if isinstance(start_at, datetime)
+            else None,
+            "stop_at": stop_at.isoformat() if isinstance(stop_at, datetime) else None,
+            "active": bool(session.get("active")),
+            "duration_active_s": session.get("duration_active_s"),
+            "duration_inactive_s": session.get("duration_inactive_s"),
+            "energy_all_wh": session.get("energy_all_wh"),
+            "energy_solar_wh": session.get("energy_solar_wh"),
+            "cost": session.get("cost"),
+            "cost_source": session.get("cost_source"),
+            "dynamic": bool(session.get("dynamic")),
+        }
+
+    def _store_emobility_energy(
+        self,
+        aggregate: dict[str, dict[str, Any]],
+        active_sessions: list[dict[str, Any]],
+    ) -> None:
+        """Store aggregated per-card energy, cost, last and active sessions."""
+        if self._emobility_storage_id is None:
+            return
+        storage_id = self._emobility_storage_id
         for card in self._emobility_cards:
             rfid = str(card["rfid"])
             entry = aggregate.get(rfid.upper(), {})
-            energy_key = card_data_key(self._emobility_storage_id, rfid, "energy")
+            energy_key = card_data_key(storage_id, rfid, "energy")
+            cost_key = card_data_key(storage_id, rfid, "cost")
+            last_key = card_data_key(storage_id, rfid, "last-session")
+            last_session = entry.get("last_session")
             self._mydata[energy_key] = round(float(entry.get("energy_all", 0.0)), 3)
-            attributes: dict[str, Any] = {
+            self._mydata[f"{energy_key}-attributes"] = {
                 "sessions": int(entry.get("sessions", 0)),
                 "solar_energy_wh": round(float(entry.get("energy_solar", 0.0)), 3),
                 "status": card.get("status"),
+                "cost_total": entry.get("cost_total"),
+                "cost_source": entry.get("cost_source"),
             }
-            last_session = entry.get("last_session")
-            if isinstance(last_session, datetime):
-                attributes["last_session"] = last_session.isoformat()
-                attributes["last_session_energy_wh"] = round(
-                    float(entry.get("last_session_energy", 0.0)), 3
+            self._mydata[cost_key] = entry.get("cost_total")
+            self._mydata[f"{cost_key}-attributes"] = {
+                "cost_source": entry.get("cost_source"),
+                "fallback_price": self._emobility_fallback_price,
+                "fallback_price_source": self._emobility_fallback_price_source,
+            }
+            if isinstance(last_session, dict):
+                last_start = last_session.get("start_at")
+                self._mydata[last_key] = (
+                    last_start if isinstance(last_start, datetime) else None
                 )
-            self._mydata[f"{energy_key}-attributes"] = attributes
+                self._mydata[f"{last_key}-attributes"] = (
+                    self._emobility_session_attributes(last_session)
+                )
+            else:
+                self._mydata[last_key] = None
+                self._mydata[f"{last_key}-attributes"] = None
+
+        active = active_sessions[0] if active_sessions else None
+        if active is not None:
+            rfid = str(active.get("rfid") or "").strip()
+            card = self._emobility_cards_by_rfid.get(rfid.upper()) if rfid else None
+            vehicle = (
+                self._emobility_vehicles_by_rfid.get(rfid.upper()) if rfid else None
+            )
+            label = (
+                (vehicle or {}).get("name")
+                or (card or {}).get("name")
+                or rfid
+                or "No card"
+            )
+            self._mydata["emobility-active-session"] = label
+            self._mydata["emobility-active-session-attributes"] = (
+                self._emobility_session_attributes(active)
+            )
+        else:
+            self._mydata["emobility-active-session"] = None
+            self._mydata["emobility-active-session-attributes"] = None
+
+    def _detect_emobility_session_events(
+        self, normalized_sessions: list[dict[str, Any]]
+    ) -> None:
+        """Detect newly completed sessions and queue event entity payloads."""
+        finished = [
+            session
+            for session in normalized_sessions
+            if session.get("stop_at") is not None
+        ]
+        finished_ids = {
+            str(session.get("session_id") or session.get("id")) for session in finished
+        }
+        if self._emobility_completed_session_ids is None:
+            self._emobility_completed_session_ids = finished_ids
+            return
+        new_ids = finished_ids - self._emobility_completed_session_ids
+        for session in sorted(
+            finished,
+            key=lambda item: item.get("stop_at") or datetime.min.replace(tzinfo=UTC),
+        ):
+            session_key = str(session.get("session_id") or session.get("id"))
+            if session_key not in new_ids:
+                continue
+            self._emobility_pending_events.append(
+                {
+                    "event_type": "finished",
+                    "attributes": self._emobility_session_attributes(session),
+                }
+            )
+        if len(self._emobility_pending_events) > 100:
+            self._emobility_pending_events = self._emobility_pending_events[-100:]
+        self._emobility_completed_session_ids.update(finished_ids)
+
+    async def _async_get_energy_dashboard_price(
+        self,
+    ) -> tuple[float | None, str | None]:
+        """Return the Energy Dashboard grid import price fallback."""
+        try:
+            manager = await async_get_energy_manager(self.hass)
+        except Exception as ex:  # noqa: BLE001 - optional HA component
+            _LOGGER.debug("Could not read Energy Dashboard preferences: %s", ex)
+            return None, None
+        data = getattr(manager, "data", None)
+        if not isinstance(data, dict):
+            return None, None
+        for source in data.get("energy_sources", []):
+            if not isinstance(source, dict) or source.get("type") != "grid":
+                continue
+            flows: list[dict[str, Any]] = [source]
+            legacy_flows = source.get("flow_from")
+            if isinstance(legacy_flows, list):
+                flows = [f for f in legacy_flows if isinstance(f, dict)]
+            for flow in flows:
+                number = flow.get("number_energy_price")
+                if (
+                    isinstance(number, (int, float))
+                    and not isinstance(number, bool)
+                    and math.isfinite(number)
+                    and number > 0
+                ):
+                    return float(number), "energy_dashboard"
+                entity_id = flow.get("entity_energy_price")
+                if isinstance(entity_id, str) and entity_id:
+                    state = self.hass.states.get(entity_id)
+                    if state is None:
+                        continue
+                    try:
+                        value = float(state.state)
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isfinite(value) and value > 0:
+                        return value, "energy_dashboard"
+        return None, None
 
     async def _load_and_process_emobility(self) -> None:
-        """Load cards and charging sessions from the E3DC eMobility cloud."""
+        """Load cards, vehicles and charging sessions from the cloud."""
         if self._emobility_client is None or self._emobility_storage_id is None:
             return
         self._next_emobility_update = time() + EMOBILITY_REFRESH_INTERVAL
+        last_error: str | None = None
+
+        (
+            fallback_price,
+            fallback_source,
+        ) = await self._async_get_energy_dashboard_price()
+        self._emobility_fallback_price = fallback_price
+        self._emobility_fallback_price_source = fallback_source
+        self._mydata["emobility-energy-price"] = fallback_price
+        self._mydata["emobility-energy-price-source"] = fallback_source
+        self._mydata["emobility-energy-price-attributes"] = {"source": fallback_source}
 
         try:
             cards = await self._emobility_client.async_get_cards()
         except HomeAssistantError as ex:
+            last_error = str(ex)
             self._log_loader_error(
                 "emobility_cards", "Failed to load eMobility cards", ex
             )
@@ -1814,37 +2067,302 @@ class E3DCCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._store_emobility_cards()
 
         try:
+            vehicles = await self._emobility_client.async_get_cars()
+        except HomeAssistantError as ex:
+            last_error = str(ex)
+            self._log_loader_error(
+                "emobility_vehicles", "Failed to load eMobility vehicles", ex
+            )
+            self._next_emobility_update = time() + 60
+        else:
+            self._emobility_vehicles_by_rfid = {
+                str(vehicle["rfid"]).upper(): vehicle
+                for vehicle in vehicles
+                if vehicle.get("rfid")
+            }
+        self._store_all_emobility_vehicles()
+
+        try:
             sessions = await self._emobility_client.async_get_sessions()
         except HomeAssistantError as ex:
+            last_error = str(ex)
             self._log_loader_error(
                 "emobility_sessions",
                 "Failed to load eMobility charging sessions",
                 ex,
             )
             self._next_emobility_update = time() + 60
+            self._mydata["emobility-status"] = "error"
+            self._mydata["emobility-status-attributes"] = {
+                "last_error": last_error,
+            }
             return
 
-        if not self._emobility_cards:
-            return
-        self._store_emobility_energy(aggregate_card_sessions(sessions))
+        self._emobility_sessions = sessions
+        wallbox_names = self._emobility_wallbox_names()
+        normalized_sessions = [
+            normalize_session(session, fallback_price) for session in sessions
+        ]
+        for session in normalized_sessions:
+            session["wallbox"] = wallbox_names.get(
+                session["wallbox_id"], session["wallbox_id"] or None
+            )
+        self._detect_emobility_session_events(normalized_sessions)
+        aggregate = aggregate_card_sessions(sessions, fallback_price, wallbox_names)
+        active_sessions = find_active_sessions(sessions, fallback_price, wallbox_names)
+        self._store_emobility_energy(aggregate, active_sessions)
 
-    async def async_set_emobility_card_active(self, rfid: str, active: bool) -> None:
-        """Activate or block an eMobility charging card."""
+        status = "connected" if last_error is None else "error"
+        self._mydata["emobility-status"] = status
+        sync_time = datetime.now(UTC) if status == "connected" else None
+        if sync_time is not None:
+            self._mydata["emobility-last-sync"] = sync_time
+        self._mydata["emobility-status-attributes"] = {
+            "last_error": last_error,
+            "last_sync": sync_time.isoformat() if sync_time else None,
+        }
+        self._mydata["emobility-card-count"] = len(self._emobility_cards)
+        self._mydata["emobility-vehicle-count"] = len(self._emobility_vehicles_by_rfid)
+
+    async def async_update_emobility_card(
+        self,
+        rfid: str,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        status: str | None = None,
+    ) -> None:
+        """Update name, description or status of an eMobility card."""
         if self._emobility_client is None or self._emobility_storage_id is None:
             raise HomeAssistantError("E3DC eMobility cloud is not enabled")
         card = self._emobility_cards_by_rfid.get(str(rfid).upper())
         if card is None:
             raise HomeAssistantError(f"Unknown eMobility card {rfid}")
-        status = CARD_STATUS_ACTIVE if active else CARD_STATUS_BLOCKED
+        new_name = card.get("name", "") if name is None else str(name)
+        new_description = (
+            card.get("description", "") if description is None else str(description)
+        )
+        new_status = card.get("status", "") if status is None else str(status)
         try:
-            await self._emobility_client.async_set_card_status(card, status)
+            await self._emobility_client.async_update_card(
+                card,
+                name=new_name,
+                description=new_description,
+                status=new_status,
+            )
         except HomeAssistantError as ex:
             raise HomeAssistantError(
                 f"Failed to update eMobility card {rfid}: {ex}"
             ) from ex
-        card["status"] = status
-        key = card_data_key(self._emobility_storage_id, rfid, "active")
-        self._mydata[key] = active
+        card["name"] = new_name
+        card["description"] = new_description
+        card["status"] = new_status
+        storage_id = self._emobility_storage_id
+        self._mydata[card_data_key(storage_id, rfid, "active")] = is_card_active(
+            new_status
+        )
+        self._mydata[card_data_key(storage_id, rfid, "name")] = new_name
+        self._mydata[card_data_key(storage_id, rfid, "description")] = new_description
+        energy_attributes_key = (
+            f"{card_data_key(storage_id, rfid, 'energy')}-attributes"
+        )
+        if isinstance(self._mydata.get(energy_attributes_key), dict):
+            self._mydata[energy_attributes_key] = {
+                **self._mydata[energy_attributes_key],
+                "status": new_status,
+            }
+
+    async def async_set_emobility_card_active(self, rfid: str, active: bool) -> None:
+        """Activate or block an eMobility charging card."""
+        status = CARD_STATUS_ACTIVE if active else CARD_STATUS_BLOCKED
+        await self.async_update_emobility_card(rfid, status=status)
+
+    async def async_delete_emobility_card(self, rfid: str) -> str:
+        """Delete a card in the portal and clean up its local data."""
+        if self._emobility_client is None or self._emobility_storage_id is None:
+            raise HomeAssistantError("E3DC eMobility cloud is not enabled")
+        card = self._emobility_cards_by_rfid.get(str(rfid).upper())
+        if card is None:
+            raise HomeAssistantError(f"Unknown eMobility card {rfid}")
+        try:
+            await self._emobility_client.async_delete_card(card)
+        except HomeAssistantError as ex:
+            raise HomeAssistantError(
+                f"Failed to delete eMobility card {rfid}: {ex}"
+            ) from ex
+        identifier = card_device_identifier(self._emobility_storage_id, rfid)
+        self._emobility_cards = [
+            item
+            for item in self._emobility_cards
+            if str(item.get("rfid")).upper() != str(rfid).upper()
+        ]
+        self._emobility_cards_by_rfid.pop(str(rfid).upper(), None)
+        for suffix in (
+            "active",
+            "name",
+            "description",
+            "energy",
+            "cost",
+            "last-session",
+            "vehicle",
+        ):
+            key = card_data_key(self._emobility_storage_id, rfid, suffix)
+            self._mydata.pop(key, None)
+            self._mydata.pop(f"{key}-attributes", None)
+        self._mydata["emobility-card-count"] = len(self._emobility_cards)
+        self._next_emobility_update = 0
+        self.async_update_listeners()
+        return identifier
+
+    async def async_update_emobility_vehicle(
+        self, rfid: str, fields: dict[str, Any]
+    ) -> None:
+        """Create or update the vehicle record assigned to a card."""
+        if self._emobility_client is None or self._emobility_storage_id is None:
+            raise HomeAssistantError("E3DC eMobility cloud is not enabled")
+        card = self._emobility_cards_by_rfid.get(str(rfid).upper())
+        if card is None:
+            raise HomeAssistantError(f"Unknown eMobility card {rfid}")
+        current = self._emobility_vehicles_by_rfid.get(str(rfid).upper(), {})
+
+        def value(key: str, default: Any = "") -> Any:
+            return fields[key] if key in fields else current.get(key, default)
+
+        payload = {
+            "name": str(value("name") or ""),
+            "description": str(value("description") or ""),
+            "color": str(value("color") or ""),
+            "horsepower": str(value("horsepower") or ""),
+            "licensePlate": str(value("license_plate") or ""),
+            "avgConsumption": value("avg_consumption", 0) or 0,
+            "batteryCapacity": value("battery_capacity", 0) or 0,
+        }
+        try:
+            await self._emobility_client.async_save_vehicle(
+                str(card["rfid"]), current.get("id"), payload
+            )
+        except HomeAssistantError as ex:
+            raise HomeAssistantError(
+                f"Failed to update eMobility vehicle for {rfid}: {ex}"
+            ) from ex
+        updated = {
+            **current,
+            "rfid": str(card["rfid"]),
+            "name": payload["name"],
+            "description": payload["description"],
+            "license_plate": payload["licensePlate"],
+            "color": payload["color"],
+            "horsepower": payload["horsepower"],
+            "avg_consumption": payload["avgConsumption"],
+            "battery_capacity": payload["batteryCapacity"],
+        }
+        self._emobility_vehicles_by_rfid[str(card["rfid"]).upper()] = updated
+        self._store_emobility_vehicle(card)
+        self._store_all_emobility_vehicles()
+        self._next_emobility_update = 0
+
+    async def async_set_wallbox_prices(
+        self, wallbox_index: int, price_type: str, prices: list[dict[str, Any]]
+    ) -> None:
+        """Replace the charge/discharge price list of a wallbox."""
+        if self._emobility_client is None:
+            raise HomeAssistantError("E3DC eMobility cloud is not enabled")
+        try:
+            await self._emobility_client.async_set_wallbox_prices(
+                wallbox_index, price_type, prices
+            )
+        except HomeAssistantError as ex:
+            raise HomeAssistantError(f"Failed to update wallbox prices: {ex}") from ex
+
+    async def async_export_emobility_report(
+        self,
+        *,
+        rfid: str | None,
+        start: datetime,
+        end: datetime,
+        report_format: str,
+    ) -> dict[str, str]:
+        """Export charging sessions as PDF or CSV into /config/www/e3dc_reports."""
+        if self._emobility_client is None or self._emobility_storage_id is None:
+            raise HomeAssistantError("E3DC eMobility cloud is not enabled")
+        report_dir = Path(self.hass.config.path("www", "e3dc_reports"))
+        await self.hass.async_add_executor_job(
+            lambda: report_dir.mkdir(parents=True, exist_ok=True)
+        )
+        stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+        target = card_slug(rfid) if rfid else "all"
+        if report_format == "pdf":
+            data = await self._emobility_client.async_export_pdf(
+                start.isoformat(), end.isoformat(), rfid
+            )
+            filename = f"emobility_{target}_{stamp}.pdf"
+            path = report_dir / filename
+            await self.hass.async_add_executor_job(path.write_bytes, data)
+        else:
+            sessions = [
+                normalize_session(session, self._emobility_fallback_price)
+                for session in self._emobility_sessions
+            ]
+            filtered = []
+            for session in sessions:
+                if rfid and session["rfid"].upper() != rfid.upper():
+                    continue
+                session_start = session.get("start_at")
+                if isinstance(session_start, datetime):
+                    if session_start < start or session_start > end:
+                        continue
+                filtered.append(session)
+            output = io.StringIO()
+            writer = csv.writer(output)
+            writer.writerow(
+                [
+                    "session_id",
+                    "start_at",
+                    "stop_at",
+                    "status",
+                    "rfid",
+                    "auth_type",
+                    "wallbox_id",
+                    "energy_all_wh",
+                    "energy_solar_wh",
+                    "cost",
+                    "cost_source",
+                    "duration_active_s",
+                    "duration_inactive_s",
+                ]
+            )
+            for session in filtered:
+                writer.writerow(
+                    [
+                        session.get("session_id"),
+                        session["start_at"].isoformat()
+                        if session.get("start_at")
+                        else "",
+                        session["stop_at"].isoformat()
+                        if session.get("stop_at")
+                        else "",
+                        session.get("status"),
+                        session.get("rfid"),
+                        session.get("auth_type"),
+                        session.get("wallbox_id"),
+                        session.get("energy_all_wh"),
+                        session.get("energy_solar_wh"),
+                        session.get("cost"),
+                        session.get("cost_source"),
+                        session.get("duration_active_s"),
+                        session.get("duration_inactive_s"),
+                    ]
+                )
+            filename = f"emobility_{target}_{stamp}.csv"
+            path = report_dir / filename
+            await self.hass.async_add_executor_job(
+                path.write_text, output.getvalue(), "utf-8"
+            )
+        return {
+            "filename": filename,
+            "path": str(path),
+            "url": f"/local/e3dc_reports/{filename}",
+        }
 
     async def _load_and_process_pvi_extended(
         self, include_power: bool = True, include_energy: bool = False

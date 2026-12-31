@@ -8,6 +8,7 @@ import contextlib
 from datetime import UTC, datetime
 import json
 import logging
+import math
 import re
 import time
 from typing import Any
@@ -34,6 +35,7 @@ CARD_ACTIVE_STATUSES = frozenset({"OK", "ACTIVE"})
 CARD_STATUS_INACTIVE = frozenset(
     {"NO_AUTH", "DENIED", "REJECTED", "INACTIVE", "EXPIRED"}
 )
+WALLBOX_PRICE_TYPES = frozenset({"charge", "discharge"})
 
 _TOKEN_REFRESH_MARGIN = 60
 _REQUEST_TIMEOUT = 30
@@ -94,6 +96,21 @@ def _to_float(value: Any) -> float:
         return 0.0
 
 
+def _optional_float(value: Any) -> float | None:
+    """Return a finite float for API numeric fields, otherwise None."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(result):
+        return None
+    return result
+
+
 def parse_iso_datetime(value: Any) -> datetime | None:
     """Parse an ISO-8601 timestamp from the portal API."""
     if not isinstance(value, str) or not value.strip():
@@ -140,6 +157,42 @@ def parse_cards(payload: Any) -> list[dict[str, Any]]:
     return cards
 
 
+def parse_cars(payload: Any) -> list[dict[str, Any]]:
+    """Convert the columnar cars response into vehicle dictionaries."""
+    if not isinstance(payload, dict):
+        return []
+    rfids = payload.get("rfid")
+    if not isinstance(rfids, list):
+        return []
+
+    def column(name: str, index: int) -> Any:
+        values = payload.get(name)
+        if isinstance(values, list) and index < len(values):
+            return values[index]
+        return None
+
+    vehicles: list[dict[str, Any]] = []
+    for index in range(len(rfids)):
+        vehicles.append(
+            {
+                "id": column("id", index),
+                "rfid": str(column("rfid", index) or "").strip(),
+                "serialno": column("serialno", index),
+                "name": str(column("name", index) or ""),
+                "description": str(column("description", index) or ""),
+                "license_plate": str(column("licensePlate", index) or ""),
+                "color": str(column("color", index) or ""),
+                "horsepower": str(column("horsepower", index) or ""),
+                "avg_consumption": column("avgConsumption", index),
+                "battery_capacity": column("batteryCapacity", index),
+                "card_id": column("cardId", index),
+                "created_at": column("createdAt", index),
+                "updated_at": column("updatedAt", index),
+            }
+        )
+    return vehicles
+
+
 def parse_sessions(payload: Any) -> list[dict[str, Any]]:
     """Convert the columnar charging response into session dictionaries."""
     if not isinstance(payload, dict):
@@ -160,6 +213,13 @@ def parse_sessions(payload: Any) -> list[dict[str, Any]]:
         "stopAt",
         "energyAll",
         "energySolar",
+        "energyDischarged",
+        "chargeTimeActive",
+        "chargeTimeInactive",
+        "chargePrice",
+        "chargePriceTotal",
+        "dynamic",
+        "midEnergy",
     )
 
     def column(name: str, index: int) -> Any:
@@ -171,35 +231,169 @@ def parse_sessions(payload: Any) -> list[dict[str, Any]]:
     return [{name: column(name, index) for name in fields} for index in range(len(ids))]
 
 
+def session_cost(
+    session: dict[str, Any], fallback_price: float | None
+) -> tuple[float | None, str | None]:
+    """Return the session cost and its source.
+
+    Priority: portal total -> portal per-kWh price -> Energy Dashboard price.
+    """
+    energy_kwh = _to_float(session.get("energyAll")) / 1000.0
+    cloud_total = _optional_float(session.get("chargePriceTotal"))
+    if cloud_total is not None and (cloud_total > 0 or energy_kwh <= 0):
+        return round(cloud_total, 4), "cloud"
+
+    cloud_price = _optional_float(session.get("chargePrice"))
+    if cloud_price is not None and cloud_price > 0:
+        return round(cloud_price * energy_kwh, 4), "cloud"
+
+    if fallback_price is not None and fallback_price > 0:
+        return round(fallback_price * energy_kwh, 4), "energy_dashboard"
+
+    if energy_kwh <= 0:
+        return 0.0, None
+    return None, None
+
+
+def normalize_session(
+    session: dict[str, Any], fallback_price: float | None = None
+) -> dict[str, Any]:
+    """Normalize one raw session for aggregation, attributes and export."""
+    cost, cost_source = session_cost(session, fallback_price)
+    start_at = parse_iso_datetime(session.get("startAt"))
+    stop_at = parse_iso_datetime(session.get("stopAt"))
+    return {
+        "id": session.get("id"),
+        "session_id": str(session.get("sessionID") or ""),
+        "wallbox_id": str(session.get("wallboxID") or ""),
+        "auth_type": str(session.get("authType") or ""),
+        "rfid": str(session.get("authData") or "").strip(),
+        "status": str(session.get("status") or ""),
+        "start_at": start_at,
+        "stop_at": stop_at,
+        "active": stop_at is None,
+        "energy_all_wh": round(_to_float(session.get("energyAll")), 3),
+        "energy_solar_wh": round(_to_float(session.get("energySolar")), 3),
+        "cost": cost,
+        "cost_source": cost_source,
+        "duration_active_s": round(
+            _to_float(session.get("chargeTimeActive")) / 1000.0, 2
+        ),
+        "duration_inactive_s": round(
+            _to_float(session.get("chargeTimeInactive")) / 1000.0, 2
+        ),
+        "dynamic": bool(session.get("dynamic")),
+        "mid_energy": bool(session.get("midEnergy")),
+    }
+
+
 def aggregate_card_sessions(
     sessions: list[dict[str, Any]],
+    fallback_price: float | None = None,
+    wallbox_names: dict[str, str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Aggregate charging sessions per RFID card."""
     aggregate: dict[str, dict[str, Any]] = {}
-    for session in sessions:
-        rfid = str(session.get("authData") or "").strip().upper()
+    wallbox_names = wallbox_names or {}
+    for raw_session in sessions:
+        rfid = str(raw_session.get("authData") or "").strip().upper()
         if not rfid:
             continue
+        session = normalize_session(raw_session, fallback_price)
+        session["wallbox"] = wallbox_names.get(
+            session["wallbox_id"], session["wallbox_id"] or None
+        )
         entry = aggregate.setdefault(
             rfid,
             {
                 "energy_all": 0.0,
                 "energy_solar": 0.0,
                 "sessions": 0,
+                "cost_total": 0.0,
+                "cost_complete": True,
+                "cost_sources": set(),
                 "last_session": None,
-                "last_session_energy": 0.0,
+                "last_session_start": None,
             },
         )
-        energy = _to_float(session.get("energyAll"))
-        entry["energy_all"] += energy
-        entry["energy_solar"] += _to_float(session.get("energySolar"))
+        entry["energy_all"] += session["energy_all_wh"]
+        entry["energy_solar"] += session["energy_solar_wh"]
         entry["sessions"] += 1
-        start = parse_iso_datetime(session.get("startAt"))
-        last_session = entry["last_session"]
-        if start is not None and (last_session is None or start > last_session):
-            entry["last_session"] = start
-            entry["last_session_energy"] = energy
+        if session["cost"] is None:
+            entry["cost_complete"] = False
+        else:
+            entry["cost_total"] += session["cost"]
+            if session["cost_source"] is not None:
+                entry["cost_sources"].add(session["cost_source"])
+        start = session["start_at"]
+        last_start = entry["last_session_start"]
+        if start is not None and (last_start is None or start > last_start):
+            entry["last_session_start"] = start
+            entry["last_session"] = session
+    for entry in aggregate.values():
+        sources = entry.pop("cost_sources")
+        if not entry.pop("cost_complete"):
+            entry["cost_total"] = None
+        else:
+            entry["cost_total"] = round(entry["cost_total"], 4)
+        if len(sources) == 1:
+            entry["cost_source"] = next(iter(sources))
+        elif len(sources) > 1:
+            entry["cost_source"] = "mixed"
+        else:
+            entry["cost_source"] = None
     return aggregate
+
+
+def find_active_sessions(
+    sessions: list[dict[str, Any]],
+    fallback_price: float | None = None,
+    wallbox_names: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Return normalized sessions that are still active."""
+    wallbox_names = wallbox_names or {}
+    active: list[dict[str, Any]] = []
+    for raw_session in sessions:
+        if parse_iso_datetime(raw_session.get("stopAt")) is not None:
+            continue
+        session = normalize_session(raw_session, fallback_price)
+        session["wallbox"] = wallbox_names.get(
+            session["wallbox_id"], session["wallbox_id"] or None
+        )
+        active.append(session)
+    active.sort(
+        key=lambda item: item["start_at"] or datetime.min.replace(tzinfo=UTC),
+        reverse=True,
+    )
+    return active
+
+
+def parse_wallbox_prices(payload: Any) -> list[dict[str, Any]]:
+    """Convert the columnar wallbox prices response into a list."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("id"), list):
+        return []
+
+    def column(name: str, index: int) -> Any:
+        values = payload.get(name)
+        if isinstance(values, list) and index < len(values):
+            return values[index]
+        return None
+
+    prices: list[dict[str, Any]] = []
+    for index in range(len(payload["id"])):
+        prices.append(
+            {
+                "id": column("id", index),
+                "serialno": column("serialno", index),
+                "wallbox_id": column("wallboxID", index),
+                "from": column("from", index),
+                "to": column("to", index),
+                "price": column("price", index),
+                "created_at": column("createdAt", index),
+                "updated_at": column("updatedAt", index),
+            }
+        )
+    return prices
 
 
 def _clear_portal_cookies(session: aiohttp.ClientSession) -> None:
@@ -446,6 +640,13 @@ class EmobilityClient:
         )
         return parse_cards(payload)
 
+    async def async_get_cars(self) -> list[dict[str, Any]]:
+        """Fetch all vehicle records assigned to charging cards."""
+        payload = await self._async_request_json(
+            "GET", f"/e-mobility/{self.storage_id}/cars"
+        )
+        return parse_cars(payload)
+
     async def async_get_sessions(self) -> list[dict[str, Any]]:
         """Fetch all charging sessions."""
         payload = await self._async_request_json(
@@ -455,8 +656,15 @@ class EmobilityClient:
         )
         return parse_sessions(payload)
 
-    async def async_set_card_status(self, card: dict[str, Any], status: str) -> None:
-        """Update the status of a charging card."""
+    async def async_update_card(
+        self,
+        card: dict[str, Any],
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        status: str | None = None,
+    ) -> None:
+        """Update name, description and/or status of a charging card."""
         rfid = str(card.get("rfid") or "").strip()
         if not rfid:
             raise EmobilityError("Charging card RFID is missing")
@@ -464,11 +672,116 @@ class EmobilityClient:
             "PUT",
             f"/e-mobility/{self.storage_id}/cards/{quote(rfid, safe='')}",
             json={
-                "name": str(card.get("name") or ""),
-                "description": str(card.get("description") or ""),
-                "status": status,
+                "name": str(card.get("name") or "" if name is None else name),
+                "description": str(
+                    card.get("description") or ""
+                    if description is None
+                    else description
+                ),
+                "status": str(card.get("status") or "" if status is None else status),
             },
         )
+
+    async def async_set_card_status(self, card: dict[str, Any], status: str) -> None:
+        """Update the status of a charging card."""
+        await self.async_update_card(card, status=status)
+
+    async def async_delete_card(self, card: dict[str, Any]) -> None:
+        """Delete a charging card."""
+        rfid = str(card.get("rfid") or "").strip()
+        if not rfid:
+            raise EmobilityError("Charging card RFID is missing")
+        await self._async_request_json(
+            "DELETE",
+            f"/e-mobility/{self.storage_id}/cards/{quote(rfid, safe='')}",
+        )
+
+    async def async_save_vehicle(
+        self,
+        rfid: str,
+        vehicle_id: Any,
+        payload: dict[str, Any],
+    ) -> None:
+        """Create or update a vehicle record linked to a charging card."""
+        if vehicle_id not in (None, "", 0, "0"):
+            await self._async_request_json(
+                "PUT",
+                f"/e-mobility/{self.storage_id}/cars/{vehicle_id}",
+                json=payload,
+            )
+        else:
+            await self._async_request_json(
+                "POST",
+                f"/e-mobility/{self.storage_id}/cars",
+                json={**payload, "rfid": rfid},
+            )
+
+    async def async_get_wallbox_prices(
+        self, wallbox_index: int, price_type: str
+    ) -> list[dict[str, Any]]:
+        """Fetch wallbox charge/discharge price periods."""
+        if price_type not in WALLBOX_PRICE_TYPES:
+            raise EmobilityError(f"Unsupported wallbox price type {price_type}")
+        payload = await self._async_request_json(
+            "GET",
+            f"/wallboxes/{self.storage_id}/{wallbox_index}/prices/{price_type}",
+        )
+        return parse_wallbox_prices(payload)
+
+    async def async_set_wallbox_prices(
+        self,
+        wallbox_index: int,
+        price_type: str,
+        prices: list[dict[str, Any]],
+    ) -> None:
+        """Replace wallbox charge/discharge price periods."""
+        if price_type not in WALLBOX_PRICE_TYPES:
+            raise EmobilityError(f"Unsupported wallbox price type {price_type}")
+        await self._async_request_json(
+            "POST",
+            f"/wallboxes/{self.storage_id}/{wallbox_index}/prices/{price_type}",
+            json={"prices": prices},
+        )
+
+    async def async_export_pdf(
+        self,
+        start: str,
+        end: str,
+        rfid: str | None = None,
+    ) -> bytes:
+        """Export charging sessions as PDF."""
+        params = {"from": start, "to": end}
+        if rfid:
+            params["filter"] = f"authType=RFID,authData={rfid}"
+        session = self._http
+        path = f"/e-mobility/{self.storage_id}/charging/export/pdf"
+        for attempt in range(2):
+            await self.async_ensure_token()
+            try:
+                async with session.post(
+                    f"{EMOBILITY_API_URL}{path}",
+                    headers={"Authorization": f"Bearer {self._token}"},
+                    params=params,
+                    timeout=aiohttp.ClientTimeout(total=_REQUEST_TIMEOUT),
+                ) as response:
+                    status = response.status
+                    body = await response.read()
+            except (aiohttp.ClientError, TimeoutError) as ex:
+                raise EmobilityError(f"eMobility PDF export failed: {ex}") from ex
+            if status == 401 and attempt == 0:
+                await self.async_refresh()
+                continue
+            if status < 200 or status >= 300:
+                raise EmobilityError(f"eMobility PDF export failed with HTTP {status}")
+            if body.startswith(b"%PDF"):
+                return body
+            try:
+                return base64.b64decode(body, validate=True)
+            except Exception as ex:  # noqa: BLE001
+                raise EmobilityError(
+                    "eMobility PDF export returned invalid data"
+                ) from ex
+        raise EmobilityError("eMobility PDF export was unauthorized")
 
 
 async def async_validate_portal_login(

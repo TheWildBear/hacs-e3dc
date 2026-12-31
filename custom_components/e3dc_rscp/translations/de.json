@@ -991,7 +991,38 @@
             },
             "sgready-numeric-state": {
                 "name": "SG Ready numerisch"
-            }
+            },
+                "emobility-card-cost": {
+                    "name": "Ladekosten"
+                },
+                "emobility-card-last-session": {
+                    "name": "Letzte Session"
+                },
+                "emobility-card-vehicle": {
+                    "name": "Fahrzeug"
+                },
+                "emobility-last-sync": {
+                    "name": "Letzter Cloud-Abgleich"
+                },
+                "emobility-cloud-status": {
+                    "name": "Cloud-Status",
+                    "state": {
+                        "connected": "Verbunden",
+                        "error": "Fehler"
+                    }
+                },
+                "emobility-card-count": {
+                    "name": "Ladekarten"
+                },
+                "emobility-vehicle-count": {
+                    "name": "Fahrzeuge"
+                },
+                "emobility-energy-price": {
+                    "name": "Fallback-Strompreis"
+                },
+                "emobility-active-session": {
+                    "name": "Aktive Session"
+                }
         },
         "switch": {
             "pset-weatherregulationenabled": {
@@ -1109,7 +1140,20 @@
                     "2": "Generator manuell starten"
                 }
             }
-        }
+        },
+            "text": {
+                "emobility-card-name": {
+                    "name": "Kartenname"
+                },
+                "emobility-card-description": {
+                    "name": "Kartenbeschreibung"
+                }
+            },
+            "event": {
+                "emobility-session-finished": {
+                    "name": "Ladesession beendet"
+                }
+            }
     },
     "services": {
         "clear_power_limits": {
@@ -1185,6 +1229,94 @@
                     "description": "Lade- bzw. Entladeleistung in W."
                 }
             }
-        }
+        },
+            "delete_emobility_card": {
+                "name": "eMobility-Karte löschen",
+                "description": "Löscht eine Ladekarte aus der E3DC-eMobility-Cloud.",
+                "fields": {
+                    "device_id": {
+                        "name": "E3DC-eMobility-Karte",
+                        "description": "Zu löschendes Ladekarten-Gerät auswählen."
+                    }
+                }
+            },
+            "set_emobility_vehicle": {
+                "name": "eMobility-Fahrzeug aktualisieren",
+                "description": "Legt das Fahrzeug einer Ladekarte an oder aktualisiert es.",
+                "fields": {
+                    "device_id": {
+                        "name": "E3DC-eMobility-Karte",
+                        "description": "Ladekarten-Gerät auswählen."
+                    },
+                    "name": {
+                        "name": "Fahrzeugname",
+                        "description": "Anzeigename des Fahrzeugs."
+                    },
+                    "description": {
+                        "name": "Beschreibung",
+                        "description": "Optionale Fahrzeugbeschreibung."
+                    },
+                    "license_plate": {
+                        "name": "Kennzeichen",
+                        "description": "Kennzeichen des Fahrzeugs."
+                    },
+                    "color": {
+                        "name": "Farbe",
+                        "description": "Farbe des Fahrzeugs."
+                    },
+                    "horsepower": {
+                        "name": "Leistung (PS)",
+                        "description": "Leistung des Fahrzeugs in PS."
+                    },
+                    "avg_consumption": {
+                        "name": "Durchschnittsverbrauch",
+                        "description": "Durchschnittsverbrauch in kWh/100 km."
+                    },
+                    "battery_capacity": {
+                        "name": "Batteriekapazität",
+                        "description": "Batteriekapazität in kWh."
+                    }
+                }
+            },
+            "export_emobility_report": {
+                "name": "eMobility-Bericht exportieren",
+                "description": "Exportiert Ladesessions einer Karte oder aller Karten als PDF oder CSV.",
+                "fields": {
+                    "device_id": {
+                        "name": "E3DC-Gerät",
+                        "description": "Kartengerät für eine Karte oder Hub-Gerät für alle Karten."
+                    },
+                    "start": {
+                        "name": "Start",
+                        "description": "Optionales Startdatum/-zeit (ISO oder Datum); Standard ist der Monatserste."
+                    },
+                    "end": {
+                        "name": "Ende",
+                        "description": "Optionales Enddatum/-zeit (ISO oder Datum); Standard ist jetzt."
+                    },
+                    "format": {
+                        "name": "Format",
+                        "description": "Exportformat: pdf oder csv."
+                    }
+                }
+            },
+            "set_wallbox_prices": {
+                "name": "Wallbox-Preise setzen",
+                "description": "Ersetzt Lade-/Entladepreis-Zeiträume einer Wallbox in der E3DC-eMobility-Cloud.",
+                "fields": {
+                    "device_id": {
+                        "name": "E3DC-Wallbox",
+                        "description": "Wallbox-Gerät auswählen."
+                    },
+                    "price_type": {
+                        "name": "Preisart",
+                        "description": "charge oder discharge."
+                    },
+                    "prices": {
+                        "name": "Preise",
+                        "description": "Liste aus {from, price}-Einträgen."
+                    }
+                }
+            }
     }
 }

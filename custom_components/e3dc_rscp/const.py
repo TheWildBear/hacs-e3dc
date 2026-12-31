@@ -105,6 +105,10 @@ SERVICE_SET_POWER_LIMITS = "set_power_limits"
 SERVICE_MANUAL_CHARGE = "manual_charge"
 SERVICE_SET_WALLBOX_MAX_CHARGE_CURRENT = "set_wallbox_max_charge_current"
 SERVICE_SET_POWER_MODE = "set_power_mode"
+SERVICE_DELETE_EMOBILITY_CARD = "delete_emobility_card"
+SERVICE_SET_EMOBILITY_VEHICLE = "set_emobility_vehicle"
+SERVICE_EXPORT_EMOBILITY_REPORT = "export_emobility_report"
+SERVICE_SET_WALLBOX_PRICES = "set_wallbox_prices"
 MAX_WALLBOXES_POSSIBLE = 8  # 8 is the maximum according to RSCP Specification
 
 PLATFORMS: list[Platform] = [
@@ -114,6 +118,8 @@ PLATFORMS: list[Platform] = [
     Platform.BUTTON,
     Platform.NUMBER,
     Platform.SELECT,
+    Platform.TEXT,
+    Platform.EVENT,
 ]
 
 

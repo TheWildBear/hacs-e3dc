@@ -985,7 +985,38 @@
             },
             "sgready-numeric-state": {
                 "name": "SG Ready numeric"
-            }
+            },
+                "emobility-card-cost": {
+                    "name": "Charging cost"
+                },
+                "emobility-card-last-session": {
+                    "name": "Last session"
+                },
+                "emobility-card-vehicle": {
+                    "name": "Vehicle"
+                },
+                "emobility-last-sync": {
+                    "name": "Last cloud sync"
+                },
+                "emobility-cloud-status": {
+                    "name": "Cloud status",
+                    "state": {
+                        "connected": "Connected",
+                        "error": "Error"
+                    }
+                },
+                "emobility-card-count": {
+                    "name": "Charging cards"
+                },
+                "emobility-vehicle-count": {
+                    "name": "Vehicles"
+                },
+                "emobility-energy-price": {
+                    "name": "Fallback energy price"
+                },
+                "emobility-active-session": {
+                    "name": "Active session"
+                }
         },
         "switch": {
             "pset-weatherregulationenabled": {
@@ -1103,7 +1134,20 @@
                     "2": "Manual generator start"
                 }
             }
-        }
+        },
+            "text": {
+                "emobility-card-name": {
+                    "name": "Card name"
+                },
+                "emobility-card-description": {
+                    "name": "Card description"
+                }
+            },
+            "event": {
+                "emobility-session-finished": {
+                    "name": "Charging session finished"
+                }
+            }
     },
     "services": {
         "clear_power_limits": {
@@ -1179,6 +1223,94 @@
                     "description": "Amount to charge in W."
                 }
             }
-        }
+        },
+            "delete_emobility_card": {
+                "name": "Delete eMobility card",
+                "description": "Deletes a charging card from the E3DC eMobility cloud.",
+                "fields": {
+                    "device_id": {
+                        "name": "E3DC eMobility card",
+                        "description": "Select the charging card device to delete."
+                    }
+                }
+            },
+            "set_emobility_vehicle": {
+                "name": "Update eMobility vehicle",
+                "description": "Creates or updates the vehicle record assigned to a charging card.",
+                "fields": {
+                    "device_id": {
+                        "name": "E3DC eMobility card",
+                        "description": "Select the charging card device."
+                    },
+                    "name": {
+                        "name": "Vehicle name",
+                        "description": "Display name of the vehicle."
+                    },
+                    "description": {
+                        "name": "Description",
+                        "description": "Optional vehicle description."
+                    },
+                    "license_plate": {
+                        "name": "License plate",
+                        "description": "Vehicle license plate."
+                    },
+                    "color": {
+                        "name": "Color",
+                        "description": "Vehicle color."
+                    },
+                    "horsepower": {
+                        "name": "Horsepower",
+                        "description": "Vehicle horsepower."
+                    },
+                    "avg_consumption": {
+                        "name": "Average consumption",
+                        "description": "Average consumption in kWh/100 km."
+                    },
+                    "battery_capacity": {
+                        "name": "Battery capacity",
+                        "description": "Battery capacity in kWh."
+                    }
+                }
+            },
+            "export_emobility_report": {
+                "name": "Export eMobility report",
+                "description": "Exports charging sessions of a card or all cards as PDF or CSV.",
+                "fields": {
+                    "device_id": {
+                        "name": "E3DC device",
+                        "description": "Card device to export one card, or hub device to export all cards."
+                    },
+                    "start": {
+                        "name": "Start",
+                        "description": "Optional start date/time (ISO or date); defaults to the first day of the current month."
+                    },
+                    "end": {
+                        "name": "End",
+                        "description": "Optional end date/time (ISO or date); defaults to now."
+                    },
+                    "format": {
+                        "name": "Format",
+                        "description": "Export format: pdf or csv."
+                    }
+                }
+            },
+            "set_wallbox_prices": {
+                "name": "Set wallbox prices",
+                "description": "Replaces wallbox charge or discharge price periods in the E3DC eMobility cloud.",
+                "fields": {
+                    "device_id": {
+                        "name": "E3DC wallbox",
+                        "description": "Select the wallbox device."
+                    },
+                    "price_type": {
+                        "name": "Price type",
+                        "description": "charge or discharge."
+                    },
+                    "prices": {
+                        "name": "Prices",
+                        "description": "List of {from, price} entries."
+                    }
+                }
+            }
     }
 }

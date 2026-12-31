@@ -345,9 +345,30 @@ For each charging card a device is created with:
 | Entity | Description |
 |--------|-------------|
 | Card active (switch) | Reads the card status from the portal. Turning it off blocks the card (`DENIED`); turning it on activates it (`OK`). Writes wait for the API response before the state changes. |
-| Charged energy (sensor) | Sum of `energyAll` over all charging sessions assigned to this card (attributes: session count, solar energy, last session time and energy) |
+| Charged energy (sensor) | Sum of `energyAll` over all charging sessions assigned to this card. |
+| Charging cost (sensor) | Cost in the configured Home Assistant currency. Uses the portal session total if available, otherwise the Energy Dashboard grid import price (fixed `number_energy_price` or the current state of `entity_energy_price`). |
+| Last session (sensor) | Start timestamp of the most recent session with attributes for end, duration, energy, cost, wallbox, card, vehicle and session ID. |
+| Vehicle (sensor) | Vehicle assigned to the card with license plate, capacity, consumption and other metadata as attributes. |
+| Card name / Card description (text) | Editable card metadata; writes are sent via the portal and state updates after success. |
 
-The eMobility cloud API is unofficial and can change without notice.
+Hub-level eMobility entities provide the cloud connection status, last
+successful sync, card/vehicle counts, the fallback energy price and the
+currently active session. A **Charging session finished** event entity fires
+for each newly completed session and can be used in automations.
+
+E3DC services for eMobility:
+
+| Service | Description |
+|---------|-------------|
+| `delete_emobility_card` | Deletes the selected card in the portal and removes its HA device/entities. |
+| `set_emobility_vehicle` | Creates or updates the vehicle record assigned to a card. |
+| `export_emobility_report` | Exports one card or all cards as PDF/CSV to `/config/www/e3dc_reports/` and returns the path and URL. |
+| `set_wallbox_prices` | Replaces the charge or discharge price periods of a wallbox in the portal. |
+
+The eMobility cloud API is unofficial and can change without notice. Costs
+fall back to the current Energy Dashboard import price; for a dynamic price
+entity this is the price at the time the integration refreshes, so historical
+session costs are only exact for a fixed price.
 
 ## Configuration Controls
 

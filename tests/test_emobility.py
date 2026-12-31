@@ -184,7 +184,7 @@ def test_parse_cards_columnar_response():
 def test_parse_sessions_and_aggregate_per_card():
     """Sessions are parsed and aggregated per card, ignoring empty auth data."""
     sessions = parse_sessions(_sessions_payload())
-    aggregate = aggregate_card_sessions(sessions)
+    aggregate = aggregate_card_sessions(sessions, fallback_price=0.33)
 
     assert len(sessions) == 4
     assert set(aggregate) == {"FB70032D"}
@@ -193,8 +193,13 @@ def test_parse_sessions_and_aggregate_per_card():
     assert entry["energy_all"] == 1400.5
     assert entry["energy_solar"] == 1150.25
     assert entry["sessions"] == 2
-    assert entry["last_session"] == datetime(2026, 8, 7, 13, 33, 53, tzinfo=UTC)
-    assert entry["last_session_energy"] == 200.5
+    assert entry["cost_total"] == 0.4622
+    assert entry["cost_source"] == "energy_dashboard"
+    last = entry["last_session"]
+    assert last["start_at"] == datetime(2026, 8, 7, 13, 33, 53, tzinfo=UTC)
+    assert last["energy_all_wh"] == 200.5
+    assert last["cost"] == 0.0662
+    assert last["cost_source"] == "energy_dashboard"
 
 
 def test_card_helpers_and_status():
@@ -298,33 +303,41 @@ async def test_coordinator_emobility_poll_and_card_update(coordinator):
     coordinator._emobility_client.async_get_sessions = AsyncMock(
         return_value=parse_sessions(_sessions_payload())
     )
-    coordinator._emobility_client.async_set_card_status = AsyncMock()
+    coordinator._emobility_client.async_get_cars = AsyncMock(return_value=[])
+    coordinator._emobility_client.async_update_card = AsyncMock()
+    coordinator._async_get_energy_dashboard_price = AsyncMock(
+        return_value=(0.33, "energy_dashboard")
+    )
 
     await coordinator._load_and_process_emobility()
 
     assert coordinator.emobility_enabled is True
     assert len(coordinator.emobility_cards) == 2
     energy_key = card_data_key("491942006461", "FB70032D", "energy")
+    cost_key = card_data_key("491942006461", "FB70032D", "cost")
+    last_key = card_data_key("491942006461", "FB70032D", "last-session")
     active_key = card_data_key("491942006461", "FB70032D", "active")
     assert coordinator._mydata[active_key] is True
     assert coordinator._mydata[energy_key] == 1400.5
+    assert coordinator._mydata[cost_key] == 0.4622
     attrs = coordinator._mydata[f"{energy_key}-attributes"]
     assert attrs["sessions"] == 2
     assert attrs["solar_energy_wh"] == 1150.25
-    assert attrs["last_session"].startswith("2026-08-07T13:33:53")
+    assert coordinator._mydata[last_key] == datetime(2026, 8, 7, 13, 33, 53, tzinfo=UTC)
+    last_attrs = coordinator._mydata[f"{last_key}-attributes"]
+    assert last_attrs["energy_all_wh"] == 200.5
+    assert last_attrs["cost"] == 0.0662
+    assert coordinator._mydata["emobility-status"] == "connected"
+    assert coordinator._mydata["emobility-card-count"] == 2
+    assert coordinator._mydata["emobility-active-session"] == "No card"
     other_active_key = card_data_key("491942006461", "52CFB2B6", "active")
     assert coordinator._mydata[other_active_key] is False
 
-    coordinator._emobility_cards_by_rfid = {
-        c["rfid"].upper(): c for c in coordinator.emobility_cards
-    }
     await coordinator.async_set_emobility_card_active("FB70032D", False)
-    coordinator._emobility_client.async_set_card_status.assert_awaited_once()
-    called_card, status = (
-        coordinator._emobility_client.async_set_card_status.await_args.args
-    )
-    assert called_card["rfid"] == "FB70032D"
-    assert status == CARD_STATUS_BLOCKED
+    coordinator._emobility_client.async_update_card.assert_awaited_once()
+    call = coordinator._emobility_client.async_update_card.await_args
+    assert call.args[0]["rfid"] == "FB70032D"
+    assert call.kwargs["status"] == CARD_STATUS_BLOCKED
     assert coordinator._mydata[active_key] is False
 
     await coordinator.async_set_emobility_card_active("FB70032D", True)
@@ -351,7 +364,7 @@ async def test_coordinator_emobility_card_error_keeps_state(coordinator):
     active_key = card_data_key("491942006461", card["rfid"], "active")
     coordinator._mydata[active_key] = True
     coordinator._emobility_client = MagicMock()
-    coordinator._emobility_client.async_set_card_status = AsyncMock(
+    coordinator._emobility_client.async_update_card = AsyncMock(
         side_effect=HomeAssistantError("boom")
     )
 
@@ -372,6 +385,8 @@ async def test_coordinator_emobility_poll_error_is_logged(coordinator):
         side_effect=HomeAssistantError("unreachable")
     )
     coordinator._emobility_client.async_get_sessions = AsyncMock(return_value=[])
+    coordinator._emobility_client.async_get_cars = AsyncMock(return_value=[])
+    coordinator._async_get_energy_dashboard_price = AsyncMock(return_value=(None, None))
 
     await coordinator._load_and_process_emobility()
 
@@ -410,11 +425,20 @@ def test_build_new_emobility_sensors():
     )
     assert [s.entity_description.key for s in sensors] == [
         "emobility-491942006461-fb70032d-energy",
+        "emobility-491942006461-fb70032d-cost",
+        "emobility-491942006461-fb70032d-last-session",
+        "emobility-491942006461-fb70032d-vehicle",
         "emobility-491942006461-52cfb2b6-energy",
+        "emobility-491942006461-52cfb2b6-cost",
+        "emobility-491942006461-52cfb2b6-last-session",
+        "emobility-491942006461-52cfb2b6-vehicle",
     ]
-    assert all(
-        s.entity_description.translation_key == "emobility-card-energy" for s in sensors
+    assert sensors[0].entity_description.translation_key == "emobility-card-energy"
+    assert sensors[1].entity_description.translation_key == "emobility-card-cost"
+    assert (
+        sensors[2].entity_description.translation_key == "emobility-card-last-session"
     )
+    assert sensors[3].entity_description.translation_key == "emobility-card-vehicle"
     assert sensors[0].unique_id == ("entry-uid_emobility-491942006461-fb70032d-energy")
 
     assert (
@@ -426,7 +450,10 @@ def test_build_new_emobility_sensors():
     ]
     more = sensor_platform._build_new_emobility_sensors(coordinator, known, "entry-uid")
     assert [s.entity_description.key for s in more] == [
-        "emobility-491942006461-aabbccdd-energy"
+        "emobility-491942006461-aabbccdd-energy",
+        "emobility-491942006461-aabbccdd-cost",
+        "emobility-491942006461-aabbccdd-last-session",
+        "emobility-491942006461-aabbccdd-vehicle",
     ]
 
 

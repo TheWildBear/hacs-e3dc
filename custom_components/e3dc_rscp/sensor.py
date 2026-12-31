@@ -1507,6 +1507,17 @@ def _build_wallbox_optional_sensors(
     return entities
 
 
+def _emobility_card_sensor(
+    coordinator: E3DCCoordinator,
+    description: E3DCSensorEntityDescription,
+    uid: str,
+    card: dict[str, Any],
+) -> E3DCSensor:
+    return E3DCSensor(
+        coordinator, description, uid, coordinator.emobility_device_info(card)
+    )
+
+
 def _build_new_emobility_sensors(
     coordinator: E3DCCoordinator, known_keys: set[str], uid: str
 ) -> list[E3DCSensor]:
@@ -1515,31 +1526,103 @@ def _build_new_emobility_sensors(
     if not coordinator.emobility_enabled or storage_id is None:
         return []
     new_entities: list[E3DCSensor] = []
+    currency = coordinator.emobility_currency
     for card in coordinator.emobility_cards:
         rfid = str(card["rfid"])
-        key = card_data_key(storage_id, rfid, "energy")
-        if key in known_keys:
+        energy_key = card_data_key(storage_id, rfid, "energy")
+        if energy_key in known_keys:
             continue
-        known_keys.add(key)
-        description = E3DCSensorEntityDescription(
-            key=key,
-            translation_key="emobility-card-energy",
-            icon="mdi:card-account-details",
-            native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
-            suggested_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-            suggested_display_precision=2,
-            device_class=SensorDeviceClass.ENERGY,
-            state_class=SensorStateClass.TOTAL_INCREASING,
+        descriptions = (
+            E3DCSensorEntityDescription(
+                key=energy_key,
+                translation_key="emobility-card-energy",
+                icon="mdi:card-account-details",
+                native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
+                suggested_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+                suggested_display_precision=2,
+                device_class=SensorDeviceClass.ENERGY,
+                state_class=SensorStateClass.TOTAL_INCREASING,
+            ),
+            E3DCSensorEntityDescription(
+                key=card_data_key(storage_id, rfid, "cost"),
+                translation_key="emobility-card-cost",
+                icon="mdi:currency-eur",
+                native_unit_of_measurement=currency,
+                suggested_display_precision=2,
+                device_class=SensorDeviceClass.MONETARY,
+                state_class=SensorStateClass.TOTAL,
+            ),
+            E3DCSensorEntityDescription(
+                key=card_data_key(storage_id, rfid, "last-session"),
+                translation_key="emobility-card-last-session",
+                icon="mdi:history",
+                device_class=SensorDeviceClass.TIMESTAMP,
+            ),
+            E3DCSensorEntityDescription(
+                key=card_data_key(storage_id, rfid, "vehicle"),
+                translation_key="emobility-card-vehicle",
+                icon="mdi:car",
+            ),
         )
-        new_entities.append(
-            E3DCSensor(
-                coordinator,
-                description,
-                uid,
-                coordinator.emobility_device_info(card),
+        for description in descriptions:
+            known_keys.add(description.key)
+            new_entities.append(
+                _emobility_card_sensor(coordinator, description, uid, card)
             )
-        )
     return new_entities
+
+
+def _build_emobility_hub_sensors(
+    coordinator: E3DCCoordinator, uid: str
+) -> list[E3DCSensor]:
+    """Build hub-level eMobility cloud status and active-session sensors."""
+    if not coordinator.emobility_enabled:
+        return []
+    currency = coordinator.emobility_currency
+    descriptions = (
+        E3DCSensorEntityDescription(
+            key="emobility-last-sync",
+            translation_key="emobility-last-sync",
+            icon="mdi:cloud-check",
+            device_class=SensorDeviceClass.TIMESTAMP,
+            entity_category=EntityCategory.DIAGNOSTIC,
+        ),
+        E3DCSensorEntityDescription(
+            key="emobility-status",
+            translation_key="emobility-cloud-status",
+            icon="mdi:cloud",
+            device_class=SensorDeviceClass.ENUM,
+            options=["connected", "error"],
+            entity_category=EntityCategory.DIAGNOSTIC,
+        ),
+        E3DCSensorEntityDescription(
+            key="emobility-card-count",
+            translation_key="emobility-card-count",
+            icon="mdi:card-account-details",
+            entity_category=EntityCategory.DIAGNOSTIC,
+        ),
+        E3DCSensorEntityDescription(
+            key="emobility-vehicle-count",
+            translation_key="emobility-vehicle-count",
+            icon="mdi:car",
+            entity_category=EntityCategory.DIAGNOSTIC,
+        ),
+        E3DCSensorEntityDescription(
+            key="emobility-energy-price",
+            translation_key="emobility-energy-price",
+            icon="mdi:currency-eur",
+            native_unit_of_measurement=f"{currency}/kWh",
+            suggested_display_precision=4,
+            state_class=SensorStateClass.MEASUREMENT,
+            entity_category=EntityCategory.DIAGNOSTIC,
+        ),
+        E3DCSensorEntityDescription(
+            key="emobility-active-session",
+            translation_key="emobility-active-session",
+            icon="mdi:ev-station",
+        ),
+    )
+    return [E3DCSensor(coordinator, description, uid) for description in descriptions]
 
 
 def _register_emobility_sensor_listener(
@@ -2080,6 +2163,7 @@ async def async_setup_entry(
     entities.extend(
         _build_new_emobility_sensors(coordinator, emobility_keys, entry.unique_id)
     )
+    entities.extend(_build_emobility_hub_sensors(coordinator, entry.unique_id))
 
     if len(coordinator.wallboxes) > 0:
         wallbox_consumption_description = E3DCSensorEntityDescription(
